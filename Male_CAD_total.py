@@ -1257,7 +1257,7 @@ print(classification_report(y_test, y_pred_test))
 
 # # ANN Model
 
-# In[7]:
+# In[ ]:
 
 
 import numpy as np
@@ -1269,16 +1269,17 @@ from sklearn.model_selection import (train_test_split, StratifiedKFold,
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import (confusion_matrix, classification_report,
                              make_scorer, accuracy_score, precision_score,
-                             recall_score, f1_score, roc_auc_score, roc_curve)
+                             recall_score, f1_score, roc_auc_score)
 
 # Keras/ANN libraries
 from scikeras.wrappers import KerasClassifier
 import tensorflow as tf
 from tensorflow.keras import Sequential
-from tensorflow.keras.layers import Dense, Dropout
+from tensorflow.keras.layers import Dense, Dropout, Input
 
-# SMOTE
+# SMOTE and Pipeline
 from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline
 
 import matplotlib.pyplot as plt
 
@@ -1303,18 +1304,10 @@ X_train, X_test, y_train, y_test = train_test_split(
     stratify=y
 )
 
-# 3) Apply SMOTE to the training data
-sm = SMOTE(random_state=42)
-X_train_res, y_train_res = sm.fit_resample(X_train, y_train)
-
-# 4) Scale the data
-scaler = StandardScaler()
-X_train_res_scaled = scaler.fit_transform(X_train_res)
-X_test_scaled      = scaler.transform(X_test)
-
 # -----------------------------
-# 5) Define the ANN model builder function
+# 3) Define the ANN model builder function (compatible with SciKeras meta)
 def create_model(
+    meta,
     n_hidden=1,        # Number of hidden layers
     n_neurons=32,      # Number of neurons per hidden layer
     learning_rate=0.001,
@@ -1326,8 +1319,9 @@ def create_model(
     """
     model = Sequential()
     
-    # First input/hidden layer
-    model.add(Dense(n_neurons, activation=activation, input_shape=(X_train_res_scaled.shape[1],)))
+    # First input/hidden layer using meta for automatic feature count inference
+    model.add(Input(shape=(meta["n_features_in_"],)))
+    model.add(Dense(n_neurons, activation=activation))
     if dropout_rate > 0:
         model.add(Dropout(dropout_rate))
     
@@ -1346,112 +1340,126 @@ def create_model(
     return model
 
 # -----------------------------
-# 6) Wrap the model with KerasClassifier
+# 4) Wrap the model with KerasClassifier
 ann_clf = KerasClassifier(
     model=create_model,
     epochs=20,           # Number of epochs
     batch_size=32,       # Batch size
-    verbose=0            # Suppress training logs
+    verbose=0,           # Suppress training logs
+    random_state=42
 )
 
-# 7) Define neural network parameters for grid search
+# -----------------------------
+# 5) Create an imblearn Pipeline to prevent Data Leakage
+# SMOTE and StandardScaler will be fitted strictly within each training fold
+pipeline = Pipeline([
+    ('smote', SMOTE(random_state=42)),
+    ('scaler', StandardScaler()),
+    ('ann', ann_clf)
+])
+
+# -----------------------------
+# 6) Define neural network parameters for grid search (prefixed with 'ann__')
 param_grid = {
-    "model__n_hidden": [1, 2],
-    "model__n_neurons": [16, 32, 64],
-    "model__learning_rate": [1e-3, 1e-4],
-    "model__dropout_rate": [0.0, 0.2],
-    "model__activation": ["relu", "tanh"],
-    "epochs": [20, 40],
-    "batch_size": [32, 64]
+    "ann__model__n_hidden": [1, 2],
+    "ann__model__n_neurons": [16, 32, 64],
+    "ann__model__learning_rate": [1e-3, 1e-4],
+    "ann__model__dropout_rate": [0.0, 0.2],
+    "ann__model__activation": ["relu", "tanh"],
+    "ann__epochs": [20, 40],
+    "ann__batch_size": [32, 64]
 }
 
 # StratifiedKFold
 kfold = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 
-# 8) Build GridSearchCV
+# Custom scorer for AUC to handle probabilities correctly
+def auc_scorer(y_true, y_pred):
+    return roc_auc_score(y_true, y_pred)
+
+scoring = {
+    'accuracy': make_scorer(accuracy_score),
+    'precision': make_scorer(precision_score, zero_division=0),
+    'recall': make_scorer(recall_score, zero_division=0),
+    'f1': make_scorer(f1_score, zero_division=0),
+    'roc_auc': make_scorer(auc_scorer, needs_proba=True)
+}
+
+# -----------------------------
+# 7) Build GridSearchCV using the Pipeline
 grid_search = GridSearchCV(
-    estimator=ann_clf,
+    estimator=pipeline,
     param_grid=param_grid,
-    scoring="f1",   # Or "accuracy", "roc_auc", etc.
+    scoring=scoring,
+    refit="f1",   # Refit using F1 score
     cv=kfold,
-    n_jobs=-1
+    n_jobs=1,     # n_jobs=1 ensures TensorFlow stability during search
+    error_score="raise"
 )
 
-# Run the search on the oversampled and scaled training data
-# Note that we have already applied SMOTE and scaling to the data
-# Therefore, we use X_train_res_scaled and y_train_res directly
-grid_search.fit(X_train_res_scaled, y_train_res)
+# Fit on raw training data (SMOTE and scaling will be applied fold-wise safely)
+grid_search.fit(X_train, y_train)
 
 print("=== Best Parameters Found ===")
 print(grid_search.best_params_)
+print(f"Best mean CV F1 = {grid_search.best_score_:.3f}")
 
 ann_model = grid_search.best_estimator_
 
 # -----------------------------
-# 9) Calculate cross-validation metrics using the model with the best parameters
-# Note that we use the oversampled and scaled data again for cross-validation
-scoring = {
-    'accuracy': make_scorer(accuracy_score),
-    'precision': make_scorer(precision_score),
-    'recall': make_scorer(recall_score),
-    'f1': make_scorer(f1_score),
-    'roc_auc': 'roc_auc'
-}
-
+# 8) Calculate cross-validation metrics using best estimator on raw X_train/y_train
 cv_results = cross_validate(
     estimator=ann_model,
-    X=X_train_res_scaled,
-    y=y_train_res,
+    X=X_train,
+    y=y_train,
     cv=kfold,
     scoring=scoring,
     return_train_score=False,
-    n_jobs=-1
+    n_jobs=1
 )
 
-print("\n=== Cross-Validation (5-Fold) Metrics on Oversampled Training Set ===")
-for metric in scoring.keys():
+print("\n=== Cross-Validation (5-Fold) Metrics on Training Set (Leakage-Free Pipeline) ===")
+for metric in ['accuracy', 'precision', 'recall', 'f1', 'roc_auc']:
     mean_score = np.mean(cv_results[f'test_{metric}'])
     std_score = np.std(cv_results[f'test_{metric}'])
     print(f"{metric.capitalize()} = {mean_score:.3f} (± {std_score:.3f})")
 
-y_pred_cv = cross_val_predict(ann_model, X_train_res_scaled, y_train_res, cv=kfold)
+y_pred_cv = cross_val_predict(ann_model, X_train, y_train, cv=kfold, n_jobs=1)
 
-# ✅ Added: Calculate AUC for cross-validation
-y_prob_cv = cross_val_predict(ann_model, X_train_res_scaled, y_train_res, cv=kfold, method='predict_proba')
-if y_prob_cv.shape[1] == 2:
+y_prob_cv = cross_val_predict(ann_model, X_train, y_train, cv=kfold, method='predict_proba', n_jobs=1)
+if y_prob_cv.ndim == 2 and y_prob_cv.shape[1] == 2:
     y_prob_cv = y_prob_cv[:, 1]
 else:
     y_prob_cv = y_prob_cv[:, 0]
 
-train_auc_cv = roc_auc_score(y_train_res, y_prob_cv)
+train_auc_cv = roc_auc_score(y_train, y_prob_cv)
 
-cm = confusion_matrix(y_train_res, y_pred_cv)
+cm = confusion_matrix(y_train, y_pred_cv)
 tn, fp, fn, tp = cm.ravel()
 
-accuracy = accuracy_score(y_train_res, y_pred_cv)
+accuracy = accuracy_score(y_train, y_pred_cv)
 sensitivity = tp / (tp + fn) if (tp+fn) else 0.0
 specificity = tn / (tn + fp) if (tn+fp) else 0.0
 
-print("\n=== Confusion Matrix (5-Fold, Oversampled Train) ===")
+print("\n=== Confusion Matrix (5-Fold CV) ===")
 print(cm)
 print(f"Sensitivity (Recall, class=1) = {sensitivity:.3f}")
 print(f"Specificity (class=0)         = {specificity:.3f}")
 print(f"Accuracy                       = {accuracy:.3f}")
-print(f"AUC (Cross-Validation)         = {train_auc_cv:.3f}")  # ✅ Added
+print(f"AUC (Cross-Validation)         = {train_auc_cv:.3f}")
 
-print("\nClassification Report (5-Fold CV on Oversampled Train):")
-print(classification_report(y_train_res, y_pred_cv))
+print("\nClassification Report (5-Fold CV):")
+print(classification_report(y_train, y_pred_cv, zero_division=0))
 
+# -----------------------------
+# 9) Final Evaluation on Untouched Test Set
+y_pred_test = ann_model.predict(X_test)
 
-y_pred_test = ann_model.predict(X_test_scaled)
-
-y_prob_test = ann_model.predict_proba(X_test_scaled)
-
-if y_prob_test.shape[1] == 2:
-    y_prob_test = y_prob_test[:,1]
+y_prob_test = ann_model.predict_proba(X_test)
+if y_prob_test.ndim == 2 and y_prob_test.shape[1] == 2:
+    y_prob_test = y_prob_test[:, 1]
 else:
-    # If there is a single sigmoid output
-    y_prob_test = y_prob_test[:,0]
+    y_prob_test = y_prob_test[:, 0]
 
 test_cm = confusion_matrix(y_test, y_pred_test)
 tn_t, fp_t, fn_t, tp_t = test_cm.ravel()
@@ -1468,7 +1476,7 @@ print(f"Specificity = {test_spec:.3f}")
 print(f"Accuracy    = {test_acc:.3f}")
 print(f"AUC         = {test_auc:.3f}")
 print("\nClassification Report (Test):")
-print(classification_report(y_test, y_pred_test))
+print(classification_report(y_test, y_pred_test, zero_division=0))
 
 
 # # ROC_Curve
